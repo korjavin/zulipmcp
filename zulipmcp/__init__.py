@@ -9,6 +9,7 @@ from .core import (
     resolve_name,
     is_stream_private,
     format_messages,
+    actor_label,
     escape_msg_text,
     escape_msg_attr,
     get_profile,
@@ -48,5 +49,6 @@ from .core import (
     set_dismiss_emoji,
     get_dismiss_emoji,
     is_dismiss_reaction,
+    is_own_message,
     check_dismissed,
 )

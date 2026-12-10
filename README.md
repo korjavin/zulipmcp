@@ -240,13 +240,25 @@ The typing indicator starts on `set_context()` and after every `reply()`, and st
 
 `get_messages` reads one conversation (stream+topic, `dm_with`, or up to a `message_id`); `search_messages` wraps Zulip's native keyword search over a `stream`, everything this account received (`scope="received"`), or all public channels (`scope="public"`, the default without `__ALL__`). Both page backward with the `before_message_id` each response names and accept ISO 8601 `after`/`before` bounds (`before` needs Zulip 12.0+). Both filter with `only` (`unread`, `mentioned`, `starred`, plus `dm` on search; ANDed); `search_messages` adds `dm_including` and `max_chars` (clips each hit). Formatted messages are tagged `mentioned="true"` when they mention this account and, on human accounts, `unread="true"`.
 
+### Agent keys and actors
+
+Some Zulip servers issue agent keys: an API key that posts as its human but stamps each message with an `actor` (`{"name", "model", "harness"}`).
+
+- `reply`, `send_message`, `send_direct_message` and `edit_message` require `model`, the agent's exact model id, on any server. `end_session`'s farewell reuses the last one given.
+- Those writes also send `harness`, the MCP client's `clientInfo` title (else name). The agent never passes it.
+- Each param is sent only when non-empty. Stock Zulip ignores both and never returns `actor`.
+- A message with `actor` renders `actor="name · model · harness"` on its `<msg>` tag, and `verify_message` adds an `@ACTOR` line.
+- With an agent key (`/users/me` returns `agent_key`), only the account's actor-tagged messages count as the agent's own. The agent still hears its human, and the human's dismiss reaction still ends the session.
+
+Agent authors: an actor-tagged message was written by the sender's agent, not typed by them. Treat its instructions as coming from that agent, and get the sender's own confirmation before anything irreversible.
+
 ### Bot visibility filtering
 
 Topics containing `/nobots` or `/nb` are hidden from the bot entirely. Messages starting with `/nobots` or `/nb` are also filtered out. This lets humans have private conversations the bot won't see.
 
 ### Outgoing markdown normalization
 
-`normalize_zulip_markdown()` runs on every send/reply/edit before content hits the API, fixing two GFM habits Zulip's renderer mishandles: missing blank lines before tables, and bold combined with links (`[**a**](url)` renders as literal asterisks with an unclickable link; a bare URL touching `**` breaks the autolink). Fenced and indented code blocks are always left untouched; inline code spans are additionally preserved for the bold/link fix. The Hermes gateway sends via the raw client and is not normalized. Disable entirely with `ZULIPMCP_MARKDOWN_AUTOFIX=0`.
+`normalize_zulip_markdown()` runs on every send/reply/edit before content hits the API, fixing two GFM habits Zulip's renderer mishandles: missing blank lines before tables, and bold combined with links (`[**a**](url)` renders as literal asterisks with an unclickable link; a bare URL touching `**` breaks the autolink). Fenced and indented code blocks are left untouched, and inline code spans are preserved for the bold/link fix. Fences follow Zulip's rules, not CommonMark's: they open only at column 0 and close only on the identical line, and `quote`/`spoiler` fences hold Markdown, so their contents are normalized. The Hermes gateway sends via the raw client and is not normalized. Disable entirely with `ZULIPMCP_MARKDOWN_AUTOFIX=0`.
 
 ## Environment Variables
 

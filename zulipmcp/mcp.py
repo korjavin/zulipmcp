@@ -26,6 +26,7 @@ from dataclasses import dataclass
 
 from fastmcp import FastMCP
 from fastmcp.server.context import Context
+from fastmcp.server.dependencies import get_context
 
 from . import core as zulip_core
 
@@ -275,6 +276,12 @@ class SessionState:
     user_email: Optional[str] = None
     active: bool = False
     started_at: Optional[float] = None
+    # The API key is an agent key: it posts as its human, whose own messages
+    # share my_user_id, so only actor-tagged ones are ours (see _is_own).
+    agent_key: bool = False
+    # Last model id a message tool was given, kept for the process (one process
+    # serves one model); the end_session farewell reuses it.
+    model: Optional[str] = None
 
     def reset(self):
         self.stream = None
@@ -287,6 +294,35 @@ class SessionState:
 
 
 _session = SessionState()
+
+
+def _is_own(msg: dict) -> bool:
+    """True if this session's account (or, with an agent key, this agent) sent msg."""
+    return zulip_core.is_own_message(msg, _session.my_user_id, _session.agent_key)
+
+
+def _harness() -> Optional[str]:
+    """The MCP client's display name (clientInfo ``title``, else ``name``), or None.
+
+    Read from the client's ``initialize`` on every call, since the agent never passes it.
+    """
+    try:
+        params = get_context().session.client_params
+    except (RuntimeError, AttributeError):  # called outside an MCP request
+        return None
+    # mcp SDK 1.x (fastmcp 3) spells it clientInfo, 2.x (fastmcp 4) client_info
+    info = getattr(params, "client_info", None) or getattr(params, "clientInfo", None)
+    if info is None:
+        return None
+    return (info.title or info.name or "").strip() or None
+
+
+def _remember_model(model: Optional[str]) -> Optional[str]:
+    """Record a non-empty model id on the session and return it stripped."""
+    model = (model or "").strip() or None
+    if model:
+        _session.model = model
+    return model
 
 
 # ============================================================================
@@ -319,6 +355,8 @@ def _init_session(stream: str, topic: str, num_messages: int = 0) -> str:
         _logger.error(f"_init_session: get_profile() failed: {profile}")
         return f"Error: failed to fetch bot profile — check credentials and connectivity ({profile.get('msg', 'unknown error')})"
     _session.my_user_id = profile.get("user_id")
+    # Servers with agent keys return agent_key on /users/me only for one.
+    _session.agent_key = profile.get("agent_key") is not None
     _logger.debug(f"_init_session: user_id={_session.my_user_id}")
 
     _session.stream = stream
@@ -409,11 +447,12 @@ def set_context(stream: str, topic: str, num_messages: int = 20) -> str:
 
 
 @mcp.tool(tags={WRITE_TAG})
-def reply(content: str) -> str:
+def reply(content: str, model: str) -> str:
     """Reply in the current session context.
 
     Args:
         content: The message content (supports Zulip markdown).
+        model: Your exact model id (e.g. claude-opus-5-5).
 
     Returns:
         Confirmation with the sent message ID.
@@ -433,7 +472,7 @@ def reply(content: str) -> str:
     # execution (not during listen()), so the reaction event was never seen.
     if _session.last_sent_message_id and _session.my_user_id:
         dismissed_emoji = zulip_core.check_dismissed(
-            _session.last_sent_message_id, _session.my_user_id,
+            _session.last_sent_message_id, _session.my_user_id, _session.agent_key,
         )
         if dismissed_emoji:
             _logger.info(f"reply() found pre-existing dismiss :{dismissed_emoji}: on msg {_session.last_sent_message_id}")
@@ -448,7 +487,7 @@ def reply(content: str) -> str:
     if _session.last_seen_message_id:
         missed = zulip_core.fetch_new_messages(
             _session.stream, _session.topic,
-            _session.last_seen_message_id, _session.my_user_id,
+            _session.last_seen_message_id, _session.my_user_id, _session.agent_key,
         )
         if missed:
             _logger.debug(f"reply() found {len(missed)} missed messages")
@@ -460,7 +499,8 @@ def reply(content: str) -> str:
     too_long = _length_error(content, prefix)
     if too_long:
         return too_long
-    result = zulip_core.send_message(_session.stream, _session.topic, prefix + content)
+    result = zulip_core.send_message(_session.stream, _session.topic, prefix + content,
+                                     model=_remember_model(model), harness=_harness())
     if result["result"] != "success":
         _logger.error(f"reply() send_message failed: {result}")
         return f"Error sending message: {result.get('msg', 'Unknown error')}"
@@ -545,7 +585,7 @@ async def listen(timeout_hours: float, ctx: Context) -> str:
         # Check if user already reacted to dismiss while we were working.
         if _session.last_sent_message_id and _session.my_user_id:
             dismissed_emoji = zulip_core.check_dismissed(
-                _session.last_sent_message_id, _session.my_user_id,
+                _session.last_sent_message_id, _session.my_user_id, _session.agent_key,
             )
             if dismissed_emoji:
                 _logger.info(f"listen() found pre-existing dismiss :{dismissed_emoji}: on msg {_session.last_sent_message_id}")
@@ -560,7 +600,7 @@ async def listen(timeout_hours: float, ctx: Context) -> str:
         if _session.last_seen_message_id:
             catchup = zulip_core.fetch_new_messages(
                 _session.stream, _session.topic,
-                _session.last_seen_message_id, _session.my_user_id,
+                _session.last_seen_message_id, _session.my_user_id, _session.agent_key,
             )
             if catchup:
                 _session.last_seen_message_id = catchup[-1]["id"]
@@ -606,7 +646,8 @@ async def listen(timeout_hours: float, ctx: Context) -> str:
 
             # Check for dismiss reaction (e.g. :stop_sign: on a bot message)
             for r in reactions:
-                if zulip_core.is_dismiss_reaction(r, _session.my_user_id, _session.stream, _session.topic):
+                if zulip_core.is_dismiss_reaction(r, _session.my_user_id, _session.stream, _session.topic,
+                                                  agent_key=_session.agent_key):
                     emoji = r.get("emoji_name", "stop_sign")
                     _logger.info(f"listen() dismissed via :{emoji}: reaction")
                     return (
@@ -615,7 +656,7 @@ async def listen(timeout_hours: float, ctx: Context) -> str:
                     )
 
             # Filter own messages and /nobots
-            messages = [m for m in messages if m.get("sender_id") != _session.my_user_id]
+            messages = [m for m in messages if not _is_own(m)]
             if messages:
                 _session.last_seen_message_id = messages[-1]["id"]
             visible = zulip_core.filter_for_bot(messages)
@@ -762,7 +803,8 @@ def end_session(message: str = _DEFAULT_FAREWELL) -> str:
         if len(message) > budget:
             _logger.warning(f"end_session() trimmed oversized farewell to fit {zulip_core.MAX_MESSAGE_LENGTH}-char limit")
             message = message[:max(budget, 0)]
-        result = zulip_core.send_message(stream, topic, prefix + message + suffix)
+        result = zulip_core.send_message(stream, topic, prefix + message + suffix,
+                                         model=_session.model, harness=_harness())
         if result["result"] != "success":
             _logger.error(f"end_session() farewell send_message failed: {result}")
         else:
@@ -1127,13 +1169,14 @@ def verify_message(message_id: int) -> str:
 # ============================================================================
 
 @mcp.tool(tags={WRITE_TAG})
-def send_message(stream: str, topic: str, content: str) -> str:
+def send_message(stream: str, topic: str, content: str, model: str) -> str:
     """Send a message to a specific stream and topic (fire-and-forget).
 
     Args:
         stream: Stream/channel name.
         topic: Topic name.
         content: Message content (supports Zulip markdown).
+        model: Your exact model id (e.g. claude-opus-5-5).
     """
     err = _reject_if_cannot_write(stream)
     if err:
@@ -1142,19 +1185,21 @@ def send_message(stream: str, topic: str, content: str) -> str:
     too_long = _length_error(content, prefix)
     if too_long:
         return too_long
-    result = zulip_core.send_message(stream, topic, prefix + content)
+    result = zulip_core.send_message(stream, topic, prefix + content,
+                                     model=_remember_model(model), harness=_harness())
     if result["result"] != "success":
         return f"Error sending message: {result.get('msg', 'Unknown error')}"
     return f"Message sent to #{stream} > {topic} (id: {result.get('id')})"
 
 
 @mcp.tool(tags={WRITE_TAG})
-def send_direct_message(recipients: list[str], content: str) -> str:
+def send_direct_message(recipients: list[str], content: str, model: str) -> str:
     """Send a direct message (DM) to one or more users.
 
     Args:
         recipients: List of email addresses to send to (e.g., ["user@example.com"]).
         content: Message content (supports Zulip markdown).
+        model: Your exact model id (e.g. claude-opus-5-5).
     """
     if not recipients:
         return "Error: No recipients specified."
@@ -1162,7 +1207,8 @@ def send_direct_message(recipients: list[str], content: str) -> str:
     too_long = _length_error(content, prefix)
     if too_long:
         return too_long
-    result = zulip_core.send_direct_message(recipients, prefix + content)
+    result = zulip_core.send_direct_message(recipients, prefix + content,
+                                            model=_remember_model(model), harness=_harness())
     if result["result"] != "success":
         return f"Error sending DM: {result.get('msg', 'Unknown error')}"
     recipient_str = ", ".join(recipients)
@@ -1208,21 +1254,24 @@ def update_message_flags(message_ids: list[int],
                          op: Literal["add", "remove"]) -> str:
     """Add or remove a personal flag on messages (star/unstar, mark read/unread).
 
-    Flags are per-user: they change only this account's own view of the messages.
+    Flags are this account's own state; others see `read` only via read
+    receipts, where the realm enables them.
 
     Args:
-        message_ids: IDs of the messages to update.
+        message_ids: IDs of the messages to update (at most 100).
         flag: "starred", "read", or "collapsed".
         op: "add" to set the flag, "remove" to clear it.
     """
     if not message_ids:
         return "Error: Provide at least one message ID."
+    if len(message_ids) > 100:
+        return "Error: At most 100 message IDs per call."
     result = zulip_core.update_message_flags(message_ids, flag, op)
     if result["result"] != "success":
         return f"Error updating message flags: {result.get('msg', 'Unknown error')}"
-    changed = result.get("messages", [])
+    # Zulip's "messages" field just echoes the request, so report the request, not changes.
     verb = "Added" if op == "add" else "Removed"
-    out = f"{verb} flag '{flag}' on {len(changed)} message(s): {changed}"
+    out = f"{verb} flag '{flag}' on {len(message_ids)} message(s)."
     # Marking unread skips messages in channels this account is not subscribed to.
     skipped = result.get("ignored_because_not_subscribed_channels")
     if skipped:
@@ -1231,7 +1280,7 @@ def update_message_flags(message_ids: list[int],
 
 
 @mcp.tool(tags={WRITE_TAG})
-def edit_message(message_id: int, content: str) -> str:
+def edit_message(message_id: int, content: str, model: str) -> str:
     """Edit a message the bot previously sent.
 
     Use this to update a previous reply in-place (e.g. progress updates,
@@ -1240,6 +1289,7 @@ def edit_message(message_id: int, content: str) -> str:
     Args:
         message_id: The ID of the message to edit (from reply confirmation).
         content: The new message content.
+        model: Your exact model id (e.g. claude-opus-5-5).
 
     Returns:
         Confirmation or error message.
@@ -1247,7 +1297,8 @@ def edit_message(message_id: int, content: str) -> str:
     too_long = _length_error(content)
     if too_long:
         return too_long
-    result = zulip_core.edit_message(message_id, content)
+    result = zulip_core.edit_message(message_id, content, model=_remember_model(model),
+                                     harness=_harness())
     if result.get("result") != "success":
         return f"Error editing message: {result.get('msg', 'Unknown error')}"
     return f"Message {message_id} updated."

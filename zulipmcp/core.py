@@ -46,7 +46,12 @@ try:
 except ValueError:
     MAX_MESSAGE_LENGTH = 10000
 
-_FENCE_RE = re.compile(r'^(`{3,}|~{3,})')
+# Zulip's fence opener (zerver/lib/markdown/fenced_code.py FENCE_RE, language class verbatim),
+# matched with leading whitespace kept: any indent means no fence, and the rest of the line
+# must be a language plus optional header, so inline ```x``` is not a fence.
+_FENCE_RE = re.compile(r'^(`{3,}|~{3,})[ ]*(?:\{?\.?([a-zA-Z0-9_+-./#]+)[ ]*([^ ~`][^~`]*)?\}?)?$')
+# Fence languages whose contents Zulip renders as Markdown; every other fence is code.
+_MARKDOWN_FENCES = frozenset({'quote', 'quoted', 'spoiler'})
 # Inline code spans with variable-length delimiters (`` `x` ``, ``` ``x`` ```),
 # mirroring Python-Markdown's backtick pairing.
 _INLINE_CODE_RE = re.compile(r'(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)')
@@ -132,7 +137,8 @@ def normalize_zulip_markdown(content: str) -> str:
        autolinked URL, and a URL *preceded* by ``**`` never autolinks at
        all, so the rewrite also upgrades bold URLs to clickable links.
 
-    Both fixes skip fenced code blocks and indented code.  The bold/link
+    Both fixes skip fenced code blocks (fences follow Zulip's rules; ``quote``
+    and ``spoiler`` fences hold Markdown, not code) and indented code.  The bold/link
     fix also skips inline code spans; the table fix also skips blockquotes.
     Accepted edge case: a URL whose path literally contains ``**`` is
     truncated at the asterisks (literal ``*`` in URLs should be
@@ -146,35 +152,38 @@ def normalize_zulip_markdown(content: str) -> str:
 
     lines = content.split('\n')
     result: list[str] = []
-    in_fence = False
-    fence_char: str | None = None
-    fence_len = 0
+    # Open fences, innermost last: (fence line, contents are code). Zulip closes a fence only
+    # on a line identical to its opener, and opens nested fences inside quote/spoiler only.
+    fences: list[tuple[str, bool]] = []
+    after_fence = False  # Zulip pads fenced blocks with blank lines, so no table fix needed
 
     for i, line in enumerate(lines):
+        if fences:
+            fence, is_code = fences[-1]
+            if line.rstrip() == fence:
+                fences.pop()
+                result.append(line)
+                after_fence = True
+                continue
+            if is_code:
+                result.append(line)
+                continue
+
+        m = _FENCE_RE.match(line.rstrip())
+        if m:
+            fences.append((m.group(1), (m.group(2) or '').lower() not in _MARKDOWN_FENCES))
+            result.append(line)
+            after_fence = True
+            continue
+
         is_indented = line.startswith(('    ', '\t'))
         stripped = line.strip()
-
-        m = None if is_indented else _FENCE_RE.match(stripped)
-        if m:
-            fence_chars = m.group(1)
-            after_fence = stripped[len(fence_chars):]
-            if not in_fence:
-                in_fence, fence_char, fence_len = True, fence_chars[0], len(fence_chars)
-            elif fence_chars[0] == fence_char and len(fence_chars) >= fence_len and not after_fence:
-                in_fence = False
-                fence_char = None
-            result.append(line)
-            continue
-
-        if in_fence:
-            result.append(line)
-            continue
-
         if (
             stripped
             and '|' in stripped
             and result
             and result[-1].strip()
+            and not after_fence
             and not stripped.startswith('>')
             and not is_indented
             and i + 1 < len(lines)
@@ -186,6 +195,7 @@ def normalize_zulip_markdown(content: str) -> str:
             line = _fix_bold_links(line)
 
         result.append(line)
+        after_fence = False
 
     return '\n'.join(result)
 
@@ -328,16 +338,28 @@ def get_dismiss_emoji() -> set[str]:
     return _dismiss_emoji
 
 
+def is_own_message(msg: dict, my_user_id: Optional[int], agent_key: bool = False) -> bool:
+    """True if this account sent ``msg``.
+
+    An agent key posts as its human, so the human's own messages share its
+    sender id; with ``agent_key`` only those carrying ``actor`` count as ours.
+    """
+    return (my_user_id is not None and msg.get("sender_id") == my_user_id
+            and (not agent_key or "actor" in msg))
+
+
 def is_dismiss_reaction(event: dict, bot_user_id: int,
                         stream: Optional[str] = None,
-                        topic: Optional[str] = None) -> bool:
+                        topic: Optional[str] = None,
+                        agent_key: bool = False) -> bool:
     """Check if a reaction event is a dismiss signal on a bot-authored message.
 
     Returns True if:
     - The reaction is an "add" operation
     - The emoji matches a dismiss emoji
-    - The reactor is not the bot itself
-    - The reacted-on message was sent by the bot
+    - The reactor is not the bot itself (with ``agent_key``, a reaction from
+      the account's id is its human's, so it counts)
+    - The reacted-on message was sent by the bot (see is_own_message)
     - The reacted-on message is in the given stream/topic (if specified)
 
     The last checks require one API call to fetch the message.
@@ -350,7 +372,7 @@ def is_dismiss_reaction(event: dict, bot_user_id: int,
         return False
     if event.get("emoji_name") not in _dismiss_emoji:
         return False
-    if event.get("user_id") == bot_user_id:
+    if not agent_key and event.get("user_id") == bot_user_id:
         return False
 
     # Verify the reacted-on message was sent by this bot (and optionally
@@ -366,7 +388,7 @@ def is_dismiss_reaction(event: dict, bot_user_id: int,
         if result.get("result") != "success":
             return False
         msg = result.get("message", {})
-        if msg.get("sender_id") != bot_user_id:
+        if not is_own_message(msg, bot_user_id, agent_key):
             return False
         # Verify stream/topic if provided.
         # display_recipient is a string for stream messages but a list for DMs.
@@ -381,12 +403,14 @@ def is_dismiss_reaction(event: dict, bot_user_id: int,
         return False
 
 
-def check_dismissed(message_id: int, bot_user_id: int) -> Optional[str]:
+def check_dismissed(message_id: int, bot_user_id: int,
+                    agent_key: bool = False) -> Optional[str]:
     """Check if a bot message already has a dismiss reaction.
 
     Fetches the message via REST API and inspects its reactions list.
-    Returns the emoji name if a dismiss reaction from a non-bot user exists,
-    or None if no dismiss reaction is found.
+    Returns the emoji name if a dismiss reaction from a non-bot user exists
+    (with ``agent_key``, from anyone, since the account's own reactions are
+    its human's), or None if no dismiss reaction is found.
 
     This catches the race condition where a user reacts while the bot is
     busy (not in listen()), so the reaction event was never consumed.
@@ -402,7 +426,8 @@ def check_dismissed(message_id: int, bot_user_id: int) -> Optional[str]:
             return None
         msg = result.get("message", {})
         for reaction in msg.get("reactions", []):
-            if reaction.get("emoji_name") in _dismiss_emoji and reaction.get("user_id") != bot_user_id:
+            if reaction.get("emoji_name") in _dismiss_emoji and (
+                    agent_key or reaction.get("user_id") != bot_user_id):
                 return reaction["emoji_name"]
         return None
     except Exception:
@@ -678,6 +703,19 @@ def escape_msg_attr(value: Any) -> str:
     return escape_msg_text(str(value)).translate(_ATTR_ESCAPES)
 
 
+def actor_label(msg: dict) -> Optional[str]:
+    """"name · model · harness" for a message posted with an agent key, else None.
+
+    Servers with agent keys return ``actor`` ({"name", "model", "harness"}) on
+    messages an agent posted as its human; stock Zulip never sends it.
+    """
+    actor = msg.get("actor")
+    if not isinstance(actor, dict):
+        return None
+    parts = [str(actor.get(k) or "").strip() for k in ("name", "model", "harness")]
+    return " · ".join(p for p in parts if p) or None
+
+
 def format_messages(messages: list[dict], include_topic: bool = False,
                     combine: bool = True, max_chars: Optional[int] = None) -> str:
     """Format messages as XML <msg> tags.
@@ -686,6 +724,7 @@ def format_messages(messages: list[dict], include_topic: bool = False,
     Smart timestamps: date shown only when it changes, time shown on 5+ min gaps.
     include_topic=True adds stream and topic attributes to each <msg> tag, or
     a dm attribute listing participant emails for DMs.
+    Messages carrying ``actor`` get actor="name · model" (see actor_label).
     Messages carrying ``flags`` get mentioned="true" when they mention this
     account, and unread="true" when a human account hasn't read them, except
     on the account's own messages.
@@ -725,6 +764,9 @@ def format_messages(messages: list[dict], include_topic: bool = False,
         time_attr = _time_attr(msg, prev_timestamp)
 
         attrs = [f'user="{escape_msg_attr(sender)}"']
+        actor = actor_label(msg)
+        if actor:
+            attrs.append(f'actor="{escape_msg_attr(actor)}"')
         if time_attr:
             attrs.append(time_attr)
         if include_topic and msg.get("type") == "stream":
@@ -778,7 +820,8 @@ def _combine_messages(messages: list[dict]) -> list[dict]:
     current["reactions"] = list(current.get("reactions", []))
 
     for msg in messages[1:]:
-        same_user = all(msg.get(k) == current.get(k) for k in ("sender_id", "sender_full_name"))
+        # A human's message and their agent's share a sender; actor keeps them apart.
+        same_user = all(msg.get(k) == current.get(k) for k in ("sender_id", "sender_full_name", "actor"))
         time_gap = msg.get("timestamp", 0) - current.get("time_range_end", current.get("timestamp", 0))
 
         if same_user and time_gap <= 120:
@@ -868,8 +911,12 @@ def get_topic_messages(stream: str, topic: str, num_messages: int = 20,
 
 
 def fetch_new_messages(stream: str, topic: str, after_id: int,
-                       exclude_user_id: Optional[int] = None) -> list[dict]:
-    """Fetch messages after a given ID, optionally excluding a user. Sorted by ID."""
+                       exclude_user_id: Optional[int] = None,
+                       agent_key: bool = False) -> list[dict]:
+    """Fetch messages after a given ID, sorted by ID.
+
+    exclude_user_id drops that account's own messages (see is_own_message).
+    """
     if not is_private_stream_allowed(stream):
         return []
     result = get_client().get_messages({
@@ -887,7 +934,7 @@ def fetch_new_messages(stream: str, topic: str, after_id: int,
         return []
     msgs = result.get("messages", [])
     if exclude_user_id:
-        msgs = [m for m in msgs if m.get("sender_id") != exclude_user_id]
+        msgs = [m for m in msgs if not is_own_message(m, exclude_user_id, agent_key)]
     msgs.sort(key=lambda m: m["id"])
     return msgs
 
@@ -1091,34 +1138,49 @@ def fetch_narrow(narrow: list[dict], num_messages: int = 20,
     return MessagePage(readable, older_than)
 
 
-def send_message(stream: str, topic: str, content: str) -> dict:
+def _with_actor(request: dict, model: Optional[str], harness: Optional[str]) -> dict:
+    """Add the ``model`` and ``harness`` params that are given.
+
+    Servers with agent keys stamp them on the message's ``actor``; stock Zulip
+    ignores them.
+    """
+    given = {k: v.strip() for k, v in (("model", model), ("harness", harness)) if v and v.strip()}
+    return {**request, **given}
+
+
+def send_message(stream: str, topic: str, content: str,
+                 model: Optional[str] = None, harness: Optional[str] = None) -> dict:
     """Send a message. Returns API result dict with 'id' on success."""
     err = _stream_write_error(stream)
     if err:
         return err
-    return get_client().send_message({
+    return get_client().send_message(_with_actor({
         "type": "stream",
         "to": stream,
         "subject": topic,
         "content": normalize_zulip_markdown(content),
-    })
+    }, model, harness))
 
 
-def send_direct_message(recipients: list[str], content: str) -> dict:
+def send_direct_message(recipients: list[str], content: str,
+                        model: Optional[str] = None, harness: Optional[str] = None) -> dict:
     """Send a direct message (DM) to one or more users.
 
     Args:
         recipients: List of email addresses to send to.
         content: Message content (supports Zulip markdown).
+        model: Model id for servers with agent keys; omitted when empty.
+        harness: The agent's client (e.g. Claude Code) for servers with agent keys;
+            omitted when empty.
 
     Returns:
         API result dict with 'id' on success.
     """
-    return get_client().send_message({
+    return get_client().send_message(_with_actor({
         "type": "direct",
         "to": recipients,
         "content": normalize_zulip_markdown(content),
-    })
+    }, model, harness))
 
 
 def add_reaction(message_id: int, emoji_name: str) -> dict:
@@ -1156,15 +1218,16 @@ def update_message_flags(message_ids: list[int], flag: str, op: str) -> dict:
     })
 
 
-def edit_message(message_id: int, content: str) -> dict:
+def edit_message(message_id: int, content: str, model: Optional[str] = None,
+                 harness: Optional[str] = None) -> dict:
     """Edit a message's content. Returns API result dict."""
     _, err = _get_stream_message_for_write(message_id)
     if err:
         return err
-    return get_client().update_message({
+    return get_client().update_message(_with_actor({
         "message_id": message_id,
         "content": normalize_zulip_markdown(content),
-    })
+    }, model, harness))
 
 
 def move_messages(message_id: int, topic: str, stream: Optional[str] = None,
@@ -1408,12 +1471,17 @@ def verify_message(message_id: int) -> str:
     # Strip # and @ so delimiters can't be forged in content
     content = msg.get("content", "")
     content = content.replace("#", "").replace("@", "")
+    actor = actor_label(msg)
+    # The actor line is single-line and delimiter-free like the body.
+    actor_line = (f"@ACTOR: {' '.join(actor.replace('#', '').replace('@', '').split())}\n"
+                  if actor else "")
 
     return (
         f"##### VERIFIED MESSAGE BEGIN #####\n"
         f"@SENDER NAME: {sender_name}\n"
         f"@SENDER EMAIL: {sender_email}\n"
         f"@SENDER USER ID: {sender_id}\n"
+        f"{actor_line}"
         f"@TIMESTAMP: {ts_str}\n"
         f"@STREAM: {stream}\n"
         f"@TOPIC: {topic}\n"
