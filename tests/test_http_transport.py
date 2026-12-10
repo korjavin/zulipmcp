@@ -170,13 +170,16 @@ def test_run_server_uses_caller_auth_provider(
 ) -> None:
     monkeypatch.setenv("ZULIPMCP_AUTH_ISSUER", ISSUER)  # ignored when auth is passed
     ran: list[dict] = []
+    disabled: list[dict] = []
     monkeypatch.setattr(mcp, "run", lambda **kwargs: ran.append(kwargs))
+    monkeypatch.setattr(mcp, "disable", lambda **kwargs: disabled.append(kwargs))
     stub = _StubAuth()
     try:
         zmcp.run_server(transport="http", stateless=True, auth=stub)
         assert mcp.auth is stub
         assert ran == [{"transport": "http", "host": "127.0.0.1", "port": 8235,
-                        "stateless_http": True}]
+                        "stateless_http": True, "host_origin_protection": "auto"}]
+        assert disabled == [{"tags": {zmcp.LOCAL_FS_TAG}}]
         with TestClient(mcp.http_app(transport="http", stateless_http=True)) as client:
             for token, status in (("good", 200), ("bad", 401)):
                 response = client.post("/mcp", json=INIT, headers={
@@ -209,3 +212,55 @@ def test_run_server_rejects_stateless_without_http(
     monkeypatch.setattr(mcp, "run", lambda **kwargs: pytest.fail("should not start"))
     with pytest.raises(ValueError, match="stateless"):
         zmcp.run_server(transport=transport, stateless=True)
+
+
+def test_unknown_auth_variable_rejected_with_jwks(
+    auth_env: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZULIPMCP_AUTH_REQUIRED_SCOPE", "read")  # misspelled
+    with pytest.raises(ValueError, match="ZULIPMCP_AUTH_REQUIRED_SCOPE"):
+        _auth_from_env("/mcp")
+
+
+def test_run_server_keeps_preset_auth(
+    no_auth_env: None, clean_server_env: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mcp, "run", lambda **kwargs: None)
+    monkeypatch.setattr(mcp, "disable", lambda **kwargs: None)
+    stub = _StubAuth()
+    mcp.auth = stub
+    try:
+        zmcp.run_server(transport="sse")
+        assert mcp.auth is stub
+    finally:
+        mcp.auth = None
+
+
+def test_run_server_without_auth_keeps_local_fs_tools_and_guards_host(
+    no_auth_env: None, clean_server_env: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ran: list[dict] = []
+    disabled: list[dict] = []
+    monkeypatch.setattr(mcp, "run", lambda **kwargs: ran.append(kwargs))
+    monkeypatch.setattr(mcp, "disable", lambda **kwargs: disabled.append(kwargs))
+    zmcp.run_server(transport="sse")
+    assert disabled == []
+    assert ran == [{"transport": "sse", "host": "127.0.0.1", "port": 8235,
+                    "host_origin_protection": "auto"}]
+
+
+def test_run_server_rejects_unknown_transport(
+    clean_server_env: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mcp, "run", lambda **kwargs: pytest.fail("should not start"))
+    with pytest.raises(ValueError, match="Unknown transport"):
+        zmcp.run_server(transport="streamable-http")
+
+
+def test_stateless_tools_list_without_initialize(http_client: TestClient) -> None:
+    token = _token(BASE_URL + "/mcp")
+    response = http_client.post(
+        "/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        headers={**HEADERS, "Authorization": f"Bearer {token}"})
+    assert response.status_code == 200
+    assert '"get_messages"' in response.text

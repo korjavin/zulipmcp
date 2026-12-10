@@ -284,7 +284,7 @@ Topics containing `/nobots` or `/nb` are hidden from the bot entirely. Messages 
 | `ZULIPMCP_LOG_DIR` | Server log directory (defaults to `/tmp/zulipmcp_logs`); written by `run_server()`, never on import. |
 | `ZULIPMCP_MARKDOWN_AUTOFIX` | Disables all outgoing markdown normalization (blank-line-before-table injection and bold/link rewrites) when set to `0` or `false`. Defaults to enabled. |
 
-Network transports serve one Zulip identity (the `.zuliprc` account) and one session to every client: anyone holding a valid token acts as that account.
+Network transports (`sse`, `http`) serve one Zulip identity (the `.zuliprc` account) and share one session across all clients: a `set_context()` from one client moves every other client's session too, and anyone holding a valid token acts as that account. With auth on, the local filesystem tools (`fetch_image`, `fetch_file`, `upload_file`) are hidden, since remote callers don't share the server's disk. On a loopback bind, `Host`/`Origin` headers are checked against the bound host to block DNS rebinding.
 
 To use another FastMCP auth provider (e.g. an `OAuthProvider` that runs its own authorization server), pass it from Python; it replaces the `ZULIPMCP_AUTH_*` variables:
 
